@@ -5,6 +5,24 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Cell-low SMS watch.** The Textbelt module keeps a list of alert numbers
+  (`textbelt.to`), a voltage threshold (`textbelt.cell_low_v`, 0 = off) and
+  a cadence (`textbelt.cadence_min`, whole minutes, default 30, 1--1440),
+  set from its settings form. On every main-loop pass the daemon scans the
+  online battery modules' cells, and a cell strictly below the threshold is
+  texted to every stored number -- "Moon Flare: JK-1 cell 7 is 2.842 V,
+  below 3.000 V." -- at most once per cadence window per cell, per battery
+  and module. A cell that recovers and falls again warns at once; the timers
+  live in memory only, a restart may text a still-low cell once more, and no
+  phone number reaches the history. The `notify` action is unchanged: a
+  caller still supplies its own `to`.
+- The Textbelt reading carries `alert_numbers`: how many numbers the watch
+  would text, never which.
+
 ## [0.18.1] - 2026-12-13
 
 ### Added

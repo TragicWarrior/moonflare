@@ -136,7 +136,7 @@ On the dashboard each inverter shows its DC watts, and Enter opens the inverter 
 
 `libmf_service_textbelt.so` (kind `service`, driver `textbelt`) sends text messages through [Textbelt](https://textbelt.com). It needs libcurl to build, like the weather plugin.
 
-It is a *notification pathway*: it advertises the `notify` capability. A script, or the planned logic engine, can send alerts through it with the `notify` action; see [PLUGINS.md](PLUGINS.md), *Notification pathways*. It keeps no list of recipients: whoever raises an alert decides whom it goes to.
+It is a *notification pathway*: it advertises the `notify` capability. A script can send alerts through it with the `notify` action; see [PLUGINS.md](PLUGINS.md), *Notification pathways*. The action's recipients are the caller's to choose -- `to` stays required. On top of that, the module's settings hold a list of numbers of its own, for the daemon's cell-low watch: when a battery cell drops below a threshold the daemon texts those numbers, without a script and without a rules engine.
 
 Add it with **Modules → Add Module → service textbelt**. Its settings:
 
@@ -144,7 +144,12 @@ Add it with **Modules → Add Module → service textbelt**. Its settings:
 | --- | --- | --- |
 | **API Key** | `textbelt.key` | From textbelt.com. A secret: the settings, `GET /api/v1/config` and the TUI show it masked (`********` and its last four characters). Only the daemon's state file, which is mode 0600, holds it in full. |
 | **Max Texts/Hour** | `textbelt.max_per_hour` | Default 20; 0 means no limit. The REST API has no authentication, so the cap protects your credits. |
+| **Alert numbers** | `textbelt.to` | Comma-separated, up to 8. Where the cell-low watch sends its warnings. Empty means the watch sends nothing. |
+| **Cell alert below** | `textbelt.cell_low_v` | Volts; 0 (the default) turns the watch off. A cell strictly below it is the alert. |
+| **Alert every** | `textbelt.cadence_min` | Whole minutes between repeat warnings for the same cell: default 30, from 1 to 1440. |
 | **Check Credits** | the poll interval | How often it asks Textbelt how many credits are left: default 3600 s, at least 60. |
+
+The watch runs in the daemon: on every main-loop pass it looks at the cells of every online battery module, and for each cell strictly below **Cell alert below** it texts every **Alert numbers** -- "Moon Flare: JK-1 cell 7 is 2.842 V, below 3.000 V." -- at most once per **Alert every** window, per cell (module, battery, cell index). A cell that recovers above the threshold and falls again warns at once; a charger or inverter, having no cells, is left alone. Warnings count against the hourly cap, and a refused one (busy, over the cap, offline) is retried on a later pass. The timers live in memory only: after a restart a still-low cell may be texted once more, and no phone number is ever written into the history.
 
 **Send Test SMS**, a row in its settings, asks for a phone number and texts it a test message. The result shows when it's done, for example "Sent to ***2222. 38 credits left." A test costs a credit.
 
@@ -167,9 +172,10 @@ The reading has:
 - `channel` (`sms`) and `ready`;
 - `credits_remaining` and `credits_ts`;
 - `texts_sent`, `texts_failed`, `texts_queued`;
+- `alert_numbers`: how many numbers the cell-low watch would text (never which);
 - `last_text`: its `kind`, `to` (masked as `***1234`), `ok`, `text_id`, `error` and `ts`.
 
-It never holds the key or a full phone number.
+The reading never holds the key or a full phone number; the alert list lives in the module's settings, and the history never sees a watch text's number either.
 
 ## History
 

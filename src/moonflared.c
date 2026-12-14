@@ -18,6 +18,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE          /* daemon() */
 
+#include "cell_watch.h"
 #include "config.h"
 #include "device.h"
 #include "discover.h"
@@ -417,6 +418,7 @@ int main(int argc, char **argv)
             ;
         mf_devices_apply_pending();
         mf_discover_step();
+        mf_cell_watch_step();
         if (mf_history_is_open())
         {
             mf_history_flush_slice(32);
