@@ -285,6 +285,72 @@ static void test_config_rules(void)
     CHECK(!c && strstr(err, "textbelt.key"), "a key with spaces is refused");
 }
 
+/* The watch settings come from the spec too: a list normalizes into
+ * get_settings, defaults hold when absent, and bad values refuse open(). */
+static void test_watch_settings_open(void)
+{
+    char spec[512], err[256], buf[4096];
+    void *c;
+    cJSON *s;
+
+    snprintf(spec, sizeof(spec),
+             "{\"uuid\":\"bbbbbbbb-0000-4000-8000-000000000001\",\"name\":\"SMS\","
+             "\"kind\":\"service\",\"driver\":\"textbelt\","
+             "\"textbelt\":{\"key\":\"%s\",\"to\":\"555-883-8530\","
+             "\"cell_low_v\":3.0,\"cadence_min\":45}}", GOOD_KEY);
+    err[0] = '\0';
+    c = g_ops->open(spec, err, sizeof(err));
+    CHECK(c != NULL, "open with watch settings");
+    if (!c)
+        return;
+    if (g_ops->get_settings(c, buf, sizeof(buf)) == MF_OK)
+    {
+        s = cJSON_Parse(buf);
+        CHECK(s && strcmp(str(s, "textbelt.to"), "5558838530") == 0 &&
+              num(s, "textbelt.cell_low_v") == 3.0 &&
+              num(s, "textbelt.cadence_min") == 45,
+              "the spec's watch settings round-trip");
+        cJSON_Delete(s);
+    }
+    else
+        CHECK(0, "get_settings");
+    g_ops->close(c);
+
+    snprintf(spec, sizeof(spec),
+             "{\"uuid\":\"bbbbbbbb-0000-4000-8000-000000000002\",\"name\":\"SMS\","
+             "\"kind\":\"service\",\"driver\":\"textbelt\","
+             "\"textbelt\":{\"key\":\"%s\"}}", GOOD_KEY);
+    c = g_ops->open(spec, err, sizeof(err));
+    CHECK(c != NULL, "open without watch settings");
+    if (!c)
+        return;
+    if (g_ops->get_settings(c, buf, sizeof(buf)) == MF_OK)
+    {
+        s = cJSON_Parse(buf);
+        CHECK(s && strcmp(str(s, "textbelt.to"), "") == 0 &&
+              num(s, "textbelt.cell_low_v") == 0 &&
+              num(s, "textbelt.cadence_min") == 30,
+              "the watch is off by default, the cadence 30");
+        cJSON_Delete(s);
+    }
+    else
+        CHECK(0, "get_settings");
+    g_ops->close(c);
+
+    snprintf(spec, sizeof(spec),
+             "{\"uuid\":\"bbbbbbbb-0000-4000-8000-000000000003\",\"name\":\"SMS\","
+             "\"kind\":\"service\",\"driver\":\"textbelt\","
+             "\"textbelt\":{\"key\":\"%s\",\"cadence_min\":0}}", GOOD_KEY);
+    c = g_ops->open(spec, err, sizeof(err));
+    CHECK(!c && strstr(err, "cadence_min"), "a 0-minute cadence refuses open");
+    snprintf(spec, sizeof(spec),
+             "{\"uuid\":\"bbbbbbbb-0000-4000-8000-000000000004\",\"name\":\"SMS\","
+             "\"kind\":\"service\",\"driver\":\"textbelt\","
+             "\"textbelt\":{\"key\":\"%s\",\"to\":\"12345\"}}", GOOD_KEY);
+    c = g_ops->open(spec, err, sizeof(err));
+    CHECK(!c && strstr(err, "not a phone number"), "a bad number refuses open");
+}
+
 static void test_main_flow(void)
 {
     char err[256], raw[4096];
@@ -334,8 +400,9 @@ static void test_main_flow(void)
     CHECK(rc == MF_ERR_INVAL && strstr(err, "not a phone number: 12345"),
           "a test to a bad number is refused");
 
-    /* notify: a text to each number in "to", a second apart.  The module
-     * keeps no recipients of its own. */
+    /* notify: a text to each number in "to", a second apart.  The action's
+     * recipients are the caller's to choose; the stored list is the
+     * cell-low watch's, not this action's. */
     rc = g_ops->action(c, "notify", "{\"message\":\"Battery low\"}", err, sizeof(err));
     CHECK(rc == MF_ERR_INVAL && strstr(err, "needs \"to\""), "notify needs \"to\"");
     rc = g_ops->action(c, "notify", "{\"message\":\"x\",\"to\":[]}", err, sizeof(err));
@@ -389,13 +456,67 @@ static void test_main_flow(void)
     rc = g_ops->put_settings(c, "{\"textbelt.key\":\"********4567\"}", err, sizeof(err));
     run_for(c, 0.3);
     CHECK(rc == MF_OK && logged("GET /quota/") == 2, "a mask sent back keeps the key");
-    rc = g_ops->put_settings(c, "{\"textbelt.to\":\"5558838530\"}", err, sizeof(err));
-    s = settings(c);
-    CHECK(rc == MF_OK && s && !cJSON_GetObjectItemCaseSensitive(s, "textbelt.to"),
-          "no recipients are kept");
-    cJSON_Delete(s);
     rc = g_ops->put_settings(c, "{\"textbelt.max_per_hour\":2.5}", err, sizeof(err));
     CHECK(rc == MF_ERR_INVAL, "a fractional cap is refused");
+
+    /* The cell-low watch settings: the alert list round-trips (normalized,
+     * comma-joined), bad numbers are refused, 0 turns the threshold off,
+     * and the cadence is a whole number of minutes from 1 to 1440. */
+    rc = g_ops->put_settings(c, "{\"textbelt.to\":\"(555) 883-8530, 555-222-3333\"}",
+                             err, sizeof(err));
+    s = settings(c);
+    CHECK(rc == MF_OK && s && strcmp(str(s, "textbelt.to"),
+                                     "5558838530,5552223333") == 0,
+          "the alert list round-trips through get_settings");
+    cJSON_Delete(s);
+    rc = g_ops->put_settings(c, "{\"textbelt.to\":\"5558838530,12345\"}",
+                             err, sizeof(err));
+    s = settings(c);
+    CHECK(rc == MF_ERR_INVAL && strstr(err, "not a phone number") &&
+          s && strcmp(str(s, "textbelt.to"), "5558838530,5552223333") == 0,
+          "a bad number is refused and changes nothing");
+    cJSON_Delete(s);
+    rc = g_ops->put_settings(c, "{\"textbelt.to\":5558838530}", err, sizeof(err));
+    CHECK(rc == MF_ERR_INVAL, "a number where a list belongs is refused");
+    rc = g_ops->put_settings(c, "{\"textbelt.to\":\"\"}", err, sizeof(err));
+    s = settings(c);
+    CHECK(rc == MF_OK && s && strcmp(str(s, "textbelt.to"), "") == 0,
+          "an empty list is valid: the watch sends nothing");
+    cJSON_Delete(s);
+    rc = g_ops->put_settings(c, "{\"textbelt.cell_low_v\":3.2}", err, sizeof(err));
+    s = settings(c);
+    CHECK(rc == MF_OK && s && num(s, "textbelt.cell_low_v") == 3.2,
+          "the threshold round-trips");
+    cJSON_Delete(s);
+    rc = g_ops->put_settings(c, "{\"textbelt.cell_low_v\":0}", err, sizeof(err));
+    s = settings(c);
+    CHECK(rc == MF_OK && s && num(s, "textbelt.cell_low_v") == 0,
+          "0 turns the watch off");
+    cJSON_Delete(s);
+    rc = g_ops->put_settings(c, "{\"textbelt.cell_low_v\":-1}", err, sizeof(err));
+    CHECK(rc == MF_ERR_INVAL, "a negative threshold is refused");
+    s = settings(c);
+    CHECK(s && num(s, "textbelt.cadence_min") == 30, "the cadence defaults to 30");
+    cJSON_Delete(s);
+    rc = g_ops->put_settings(c, "{\"textbelt.cadence_min\":1440}", err, sizeof(err));
+    CHECK(rc == MF_OK, "a 24-hour cadence is allowed");
+    rc = g_ops->put_settings(c, "{\"textbelt.cadence_min\":0}", err, sizeof(err));
+    CHECK(rc == MF_ERR_INVAL && strstr(err, "1 to 1440"), "0 minutes is refused");
+    rc = g_ops->put_settings(c, "{\"textbelt.cadence_min\":1441}", err, sizeof(err));
+    CHECK(rc == MF_ERR_INVAL, "over a day is refused");
+    rc = g_ops->put_settings(c, "{\"textbelt.cadence_min\":2.5}", err, sizeof(err));
+    CHECK(rc == MF_ERR_INVAL, "a fractional cadence is refused");
+    rc = g_ops->put_settings(c, "{\"textbelt.cadence_min\":60}", err, sizeof(err));
+    CHECK(rc == MF_OK, "an hour between alerts");
+
+    /* The reading may say how many numbers are stored, never which. */
+    rc = g_ops->put_settings(c, "{\"textbelt.to\":\"5558838530,5552223333\"}",
+                             err, sizeof(err));
+    r = reading(c, raw, sizeof(raw));
+    CHECK(rc == MF_OK && r && num(r, "alert_numbers") == 2 &&
+          !strstr(raw, "5558838530") && !strstr(raw, "5552223333"),
+          "the reading counts the alert numbers, holding none");
+    cJSON_Delete(r);
 
     /* A new key is checked at once; this one has no credits left. */
     rc = g_ops->put_settings(c, "{\"textbelt.key\":\"" NEW_KEY "\"}", err, sizeof(err));
@@ -492,6 +613,7 @@ int main(int argc, char **argv)
         cJSON_Delete(d);
     }
     test_config_rules();
+    test_watch_settings_open();
     test_main_flow();
     test_unreachable();
     kill(srv, SIGTERM);

@@ -3,11 +3,14 @@
  * kind "service", driver "textbelt".  A notification pathway: it
  * advertises MF_CAP_NOTIFY and a "notify" block in describe(), and
  * delivers the "notify" action as one text per number in its "to"
- * (PLUGINS.md, "Notification pathways").  It keeps no recipients:
- * whoever raises an alert chooses whom it goes to.  Its settings are the
- * API key (a "secret" field, which the daemon never shows back) and a cap
- * on texts per hour (textbelt.max_per_hour).  The "test" action texts a
- * number the user gives.
+ * (PLUGINS.md, "Notification pathways").  The action's recipients are
+ * the caller's to choose; the settings keep a separate list (textbelt.to)
+ * for the daemon's own cell-low watch, with a voltage threshold
+ * (textbelt.cell_low_v) and a cadence (textbelt.cadence_min) -- see
+ * src/device/cell_watch.c.  Its other settings are the API key (a
+ * "secret" field, which the daemon never shows back) and a cap on texts
+ * per hour (textbelt.max_per_hour).  The "test" action texts a number the
+ * user gives.
  *
  * Credits left come from every send's reply and from GET /quota/{key},
  * checked every poll_interval_s (at least 60 s, default an hour), at once
@@ -43,6 +46,11 @@
 #define TB_QUEUE        16              /* texts waiting to be sent */
 #define TB_RATE_MAX     100             /* highest textbelt.max_per_hour */
 #define TB_RATE_DEFAULT 20
+#define TB_CAD_MIN      1               /* whole minutes between watch texts */
+#define TB_CAD_MAX      1440
+#define TB_CAD_DEFAULT  30
+#define TB_ALERT_TO_SZ  160             /* the stored list: 8 numbers of 16
+                                           characters, "," apart, plus NUL */
 #define TB_HOUR_S       3600.0
 #define TB_MASK         "********"      /* the daemon's secret mask */
 
@@ -62,6 +70,9 @@ typedef struct {
     int      max_per_hour;              /* 0 = no limit */
     double   check_every;
     char     base[160];
+    char     alert_to[TB_ALERT_TO_SZ];  /* the watch's numbers, "" = none */
+    double   cell_low_v;                /* volts; 0 = the watch is off */
+    int      cadence_min;               /* whole minutes, 1..1440 */
 
     CURLM   *multi;
     CURL    *easy;
@@ -181,6 +192,46 @@ static int to_parse(const char *list, char (*out)[TB_PHONE_MAX], int *n,
         return -1;
     }
     *n = k;
+    return 0;
+}
+
+/* The list as the watch stores it: the normalized numbers joined with
+ * ",", or "" for an empty list (the watch then sends nothing).  Bad
+ * numbers and too many are refused by to_parse(), with its error text. */
+static int to_store(const char *list, char *out, size_t outsz,
+                    char *err, size_t errsz)
+{
+    char nums[TB_TO_MAX][TB_PHONE_MAX];
+    int n = 0, i, off = 0;
+
+    out[0] = '\0';
+    if (to_parse(list, nums, &n, err, errsz) != 0)
+        return -1;
+    for (i = 0; i < n; i++)
+    {
+        int w = snprintf(out + off, outsz - (size_t)off, "%s%s",
+                         i ? "," : "", nums[i]);
+
+        if (w < 0 || (size_t)w >= outsz - (size_t)off)
+            return fail(err, errsz, -1, "textbelt.to is too long");
+        off += w;
+    }
+    return 0;
+}
+
+static int low_ok(double v, char *err, size_t errsz)
+{
+    if (!(v >= 0.0))             /* NaN fails this too */
+        return fail(err, errsz, -1, "textbelt.cell_low_v must be 0 (off) "
+                    "or a voltage");
+    return 0;
+}
+
+static int cadence_ok(double v, char *err, size_t errsz)
+{
+    if (v < TB_CAD_MIN || v > TB_CAD_MAX || v != (double)(int)v)
+        return fail(err, errsz, -1, "textbelt.cadence_min must be a whole "
+                    "number of minutes from 1 to 1440");
     return 0;
 }
 
@@ -496,7 +547,8 @@ static void *tb_open(const char *spec_json, char *err, size_t errsz)
     const cJSON *v;
     const char *base = getenv("MF_TEXTBELT_URL");
     tb_ctx_t *c;
-    double rate;
+    double rate, low, cad;
+    int bad = 0;
 
     if (!cJSON_IsObject(spec))
     {
@@ -517,18 +569,31 @@ static void *tb_open(const char *spec_json, char *err, size_t errsz)
     if (cJSON_IsString(v) && strncmp(v->valuestring, TB_MASK, strlen(TB_MASK)) != 0)
         snprintf(c->key, sizeof(c->key), "%s", v->valuestring);
     rate = num_of(spec_item(spec, "max_per_hour"), TB_RATE_DEFAULT);
+    v = spec_item(spec, "to");
+    if (cJSON_IsString(v) && v->valuestring[0] &&
+        to_store(v->valuestring, c->alert_to, sizeof(c->alert_to),
+                 err, errsz) != 0)
+        bad = 1;
+    low = num_of(spec_item(spec, "cell_low_v"), 0.0);
+    if (low_ok(low, err, errsz) != 0)
+        bad = 1;
+    cad = num_of(spec_item(spec, "cadence_min"), TB_CAD_DEFAULT);
+    if (cadence_ok(cad, err, errsz) != 0)
+        bad = 1;
     c->check_every = num_of(cJSON_GetObjectItemCaseSensitive(spec, "poll_interval_s"),
                             TB_CHECK_S);
     cJSON_Delete(spec);
     if (c->check_every < TB_CHECK_MIN_S)
         c->check_every = TB_CHECK_MIN_S;
-    if (key_ok(c->key, err, errsz) != 0 || rate_ok(rate, err, errsz) != 0)
+    if (key_ok(c->key, err, errsz) != 0 || rate_ok(rate, err, errsz) != 0 || bad)
     {
         memset(c->key, 0, sizeof(c->key));
         free(c);
         return NULL;
     }
     c->max_per_hour = (int)rate;
+    c->cell_low_v = low;
+    c->cadence_min = (int)cad;
     if (!g_curl_ready)
     {
         if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
@@ -671,6 +736,14 @@ static int tb_get_reading(void *ctx, char *json, size_t cap)
     cJSON_AddStringToObject(o, "provider", "textbelt");
     cJSON_AddStringToObject(o, "channel", "sms");
     cJSON_AddBoolToObject(o, "ready", !offline(c));
+    {   /* how many numbers the cell-low watch would text: the count only */
+        const char *p;
+        int n = 0;
+
+        for (p = c->alert_to; *p; p++)
+            n += *p == ',';
+        cJSON_AddNumberToObject(o, "alert_numbers", c->alert_to[0] ? n + 1 : 0);
+    }
     if (c->credits >= 0)
     {
         cJSON_AddNumberToObject(o, "credits_remaining", (double)c->credits);
@@ -719,6 +792,9 @@ static int tb_get_settings(void *ctx, char *json, size_t cap)
     mask_key(c->key, masked, sizeof(masked));
     cJSON_AddStringToObject(o, "textbelt.key", masked);
     cJSON_AddNumberToObject(o, "textbelt.max_per_hour", c->max_per_hour);
+    cJSON_AddStringToObject(o, "textbelt.to", c->alert_to);
+    cJSON_AddNumberToObject(o, "textbelt.cell_low_v", c->cell_low_v);
+    cJSON_AddNumberToObject(o, "textbelt.cadence_min", c->cadence_min);
     if (c->credits >= 0)
         cJSON_AddNumberToObject(o, "textbelt.credits", (double)c->credits);
     else
@@ -751,16 +827,20 @@ static int tb_get_settings(void *ctx, char *json, size_t cap)
     return print_to(o, json, cap);
 }
 
-/* Key, cap and check period change live.  Everything is checked before
- * anything changes; a new key is checked with Textbelt at once. */
+/* Key, cap, check period and the cell-low watch settings change live.
+ * Everything is checked before anything changes; a new key is checked
+ * with Textbelt at once. */
 static int tb_put_settings(void *ctx, const char *json, char *err, size_t errsz)
 {
     tb_ctx_t *c = ctx;
     cJSON *b = json ? cJSON_Parse(json) : NULL;
-    const cJSON *kj, *rj, *pj;
-    char key[TB_KEY_MAX];
+    const cJSON *kj, *rj, *pj, *tj, *lj, *cj;
+    char key[TB_KEY_MAX], list[TB_ALERT_TO_SZ];
     int rc = MF_OK;
-    double rate = c->max_per_hour, now = mono_now();
+    int have_list = 0, have_low = 0, have_cad = 0;
+    double rate = c->max_per_hour, low = c->cell_low_v, cad_d;
+    int cad = c->cadence_min;
+    double now = mono_now();
 
     if (!cJSON_IsObject(b))
     {
@@ -770,6 +850,9 @@ static int tb_put_settings(void *ctx, const char *json, char *err, size_t errsz)
     kj = cJSON_GetObjectItemCaseSensitive(b, "textbelt.key");
     rj = cJSON_GetObjectItemCaseSensitive(b, "textbelt.max_per_hour");
     pj = cJSON_GetObjectItemCaseSensitive(b, "poll_interval_s");
+    tj = cJSON_GetObjectItemCaseSensitive(b, "textbelt.to");
+    lj = cJSON_GetObjectItemCaseSensitive(b, "textbelt.cell_low_v");
+    cj = cJSON_GetObjectItemCaseSensitive(b, "textbelt.cadence_min");
     snprintf(key, sizeof(key), "%s", c->key);
     /* A mask sent back is the key unchanged. */
     if (cJSON_IsString(kj) &&
@@ -792,12 +875,48 @@ static int tb_put_settings(void *ctx, const char *json, char *err, size_t errsz)
         if (rate_ok(rate, err, errsz) != 0)
             rc = MF_ERR_INVAL;
     }
+    if (rc == MF_OK && tj)
+    {
+        if (!cJSON_IsString(tj))
+            rc = fail(err, errsz, MF_ERR_INVAL, "textbelt.to must be text");
+        else if (to_store(tj->valuestring, list, sizeof(list), err, errsz) != 0)
+            rc = MF_ERR_INVAL;
+        else
+            have_list = 1;
+    }
+    if (rc == MF_OK && lj)
+    {
+        low = num_of(lj, -1.0);
+        if (low_ok(low, err, errsz) != 0)
+            rc = MF_ERR_INVAL;
+        else
+            have_low = 1;
+    }
+    if (rc == MF_OK && cj)
+    {
+        cad_d = num_of(cj, -1.0);
+        if (cadence_ok(cad_d, err, errsz) != 0)
+            rc = MF_ERR_INVAL;
+        else
+        {
+            cad = (int)cad_d;
+            have_cad = 1;
+        }
+    }
     cJSON_Delete(b);
     if (rc != MF_OK)
     {
         memset(key, 0, sizeof(key));
+        memset(list, 0, sizeof(list));
         return rc;
     }
+    if (have_list)
+        snprintf(c->alert_to, sizeof(c->alert_to), "%s", list);
+    if (have_low)
+        c->cell_low_v = low;
+    if (have_cad)
+        c->cadence_min = cad;
+    memset(list, 0, sizeof(list));
     if (pj)
     {
         c->check_every = num_of(pj, c->check_every);
@@ -941,6 +1060,12 @@ static const char *tb_describe(void)
         "\"hint\":\"(textbelt.com)\",\"type\":\"secret\",\"required\":true},"
         "{\"key\":\"textbelt.max_per_hour\",\"label\":\"Max Texts/Hour\","
         "\"hint\":\"(0=no limit)\",\"type\":\"number\",\"default\":20},"
+        "{\"key\":\"textbelt.to\",\"label\":\"Alert numbers\","
+        "\"hint\":\"(comma separated)\",\"type\":\"string\"},"
+        "{\"key\":\"textbelt.cell_low_v\",\"label\":\"Cell alert below\","
+        "\"hint\":\"(volts, 0=off)\",\"type\":\"number\",\"default\":0},"
+        "{\"key\":\"textbelt.cadence_min\",\"label\":\"Alert every\","
+        "\"hint\":\"(minutes)\",\"type\":\"number\",\"default\":30},"
         "{\"key\":\"textbelt.test\",\"label\":\"Send Test SMS\","
         "\"hint\":\"(phone number)\",\"type\":\"action\",\"action\":\"test\","
         "\"param\":\"to\",\"button\":\"Send\"},"

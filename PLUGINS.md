@@ -320,7 +320,7 @@ A module that can deliver a message to people, such as the Textbelt SMS service,
   - `max_chars` is the longest message the pathway takes; longer ones are cut.
 - **The action:** `notify`, with `{"message": "...", "title": "...", "to": ...}`.
   - `message` is required. `title` is optional; an SMS sends `title: message`.
-  - `to` is required: one address, or a list (a comma-separated string or an array). A pathway keeps no recipients of its own. Whoever raises an alert (the logic engine) decides whom it goes to.
+  - `to` is required: one address, or a list (a comma-separated string or an array). Whoever raises an alert (the logic engine, a script, the daemon's own watch) decides whom it goes to. A pathway may still keep recipients of its own in its settings, for alerts it raises itself without a caller: the Textbelt module stores a list (`textbelt.to`), a voltage threshold and a cadence, and the daemon's cell-low watch texts that list when a battery cell drops below the threshold. The stored list is the module's business; the action's contract does not change -- a `notify` without `to` is still an error.
   - Return `MF_OK` as soon as the message is accepted (queued). Never wait for delivery: the loop must not block.
   - Otherwise return an error code:
 

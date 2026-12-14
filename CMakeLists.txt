@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.14)
 project(moon-flare
-    VERSION 0.18.1
+    VERSION 0.18.2
     DESCRIPTION "Moon Flare: multi-kind energy dashboard (daemon, REST, plugins, TUI)"
     LANGUAGES C)
 
@@ -122,7 +122,7 @@ target_compile_options(mf_phr PRIVATE -w)
 
 enable_testing()
 
-add_executable(moonflared src/moonflared.c src/http/http_pt.c src/plugin/loader.c src/config/config.c src/rest/routes.c src/rest/secret.c src/rest/discover.c src/device/device.c src/system/system.c
+add_executable(moonflared src/moonflared.c src/http/http_pt.c src/plugin/loader.c src/config/config.c src/rest/routes.c src/rest/secret.c src/rest/discover.c src/device/device.c src/device/cell_watch.c src/system/system.c
     src/phantom/phantom.c src/phantom/average.c)
 target_include_directories(moonflared PRIVATE
     ${CMAKE_SOURCE_DIR}
@@ -337,6 +337,17 @@ target_include_directories(test_textbelt PRIVATE
 target_link_libraries(test_textbelt PRIVATE mf_cjson)
 target_compile_options(test_textbelt PRIVATE ${MF_WARN})
 add_test(NAME textbelt COMMAND test_textbelt)
+
+# The cell-low SMS watch: the decision is pure and the daemon glue runs
+# against a stubbed device table.  No network, no daemon.
+add_executable(test_cell_watch tests/test_cell_watch.c src/device/cell_watch.c)
+target_include_directories(test_cell_watch PRIVATE
+    ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/config ${CMAKE_SOURCE_DIR}/src/plugin
+    ${CMAKE_SOURCE_DIR}/src/device ${CMAKE_SOURCE_DIR}/third_party/cJSON)
+target_link_libraries(test_cell_watch PRIVATE mf_cjson)
+target_compile_options(test_cell_watch PRIVATE ${MF_WARN})
+add_test(NAME cell_watch COMMAND test_cell_watch)
 add_executable(test_secret tests/test_secret.c src/rest/secret.c)
 target_include_directories(test_secret PRIVATE
     ${CMAKE_SOURCE_DIR}/src/rest ${CMAKE_SOURCE_DIR}/third_party/cJSON)
